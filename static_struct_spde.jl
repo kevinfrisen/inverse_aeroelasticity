@@ -21,10 +21,10 @@ addfacetset!(grid, "bottom_plate", x -> abs(x[2]) < 1.0e-6);
 # We use s and r für for solving a simpler PDE system and reconstruct theta in post-processing.
 
 # Define the interpolation scheme
-ip = Lagrange{RefTriangle, 2}()
+ip = Lagrange{RefTriangle, 1}()
 
 # Quadrature rule for the cell integrals in the weak form.
-qr = QuadratureRule{RefTriangle}(3);
+qr = QuadratureRule{RefTriangle}(2);
 
 # Constraints for essential boundary conditions.
 # Each condition should match one physical constraint from the derivation.
@@ -257,7 +257,7 @@ end
 # diagonal blocks of all three fields. It then forms the discrete Matérn
 # operator K = κ^2 C + G and returns the corresponding precision matrix
 # Q = K' * C^{-1} * K.
-function assemble_matern_precision(dh::DofHandler, cellvalues::CellValues, κ::Real)
+function assemble_matern_precision(disc::FEMDiscretization, cellvalues::CellValues, κ::Real)
     # number of basis funcsions
     n = getnbasefunctions(cellvalues)
     total_n = num_variables * n # 3 fields in total
@@ -269,13 +269,13 @@ function assemble_matern_precision(dh::DofHandler, cellvalues::CellValues, κ::R
     mass = zeros(n, n)
     stiffness = zeros(n, n)
 
-    C = allocate_matrix(dh)
-    G = allocate_matrix(dh)
+    C = allocate_matrix(disc.dof_handler)
+    G = allocate_matrix(disc.dof_handler)
 
     C_assembler = start_assemble(C)
     G_assembler = start_assemble(G)
 
-    for cell in CellIterator(dh)
+    for cell in CellIterator(disc.dof_handler)
         fill!(Cₑ, 0.0)
         fill!(Gₑ, 0.0)
         fill!(mass, 0.0)
@@ -298,14 +298,22 @@ function assemble_matern_precision(dh::DofHandler, cellvalues::CellValues, κ::R
         assemble!(C_assembler, celldofs(cell), sparse(Cₑ))
         assemble!(G_assembler, celldofs(cell), sparse(Gₑ))
     end
-    lump_matrix(C, ip)
-
+    # sparse mass matrix
+    C = lump_matrix(C, disc.interpolation)
     # discrete Matérn operator
     K = κ^2 * C + G
     # precision matrix of the discretized Matérn field
     C_inv = spdiagm(0 => 1.0 ./ diag(C))
+
+    apply_soft_constraints!(
+        disc.constraint_handler,
+        disc.constraint_noise;
+        K = K,
+        Q_rhs = C_inv,
+    )
+
     Q = Symmetric(K' * C_inv * K)
-    return Q, C, K
+    return Q, C, C_inv
 end
 
 # Assemble the Poisson-type reconstruction system for theta = (theta_1, theta_2)
@@ -318,11 +326,7 @@ function assemble_theta_system!(M_θ, f_θ, dh_θ, cv_θ, dh_sr, cv_sr, solution
     n_θ = getnbasefunctions(cv_θ)
     n_sr = getnbasefunctions(cv_sr)
 
-    Me = BlockedArray(zeros(
-        2 * n_θ, 2 * n_θ),
-        [n_θ, n_θ],
-        [n_θ, n_θ]
-    )
+    Me = BlockedArray(zeros(2 * n_θ, 2 * n_θ), [n_θ, n_θ], [n_θ, n_θ])
     fe = zeros(2 * n_θ)
 
     # precompute the stiffness matrix for a single element
@@ -380,13 +384,8 @@ end
 # Here begins the actual solving of the system
 
 # construct the system matrix
-M = allocate_matrix(disc.dof_handler)
-assemble_global!(M, disc.dof_handler, cv)
-
-# Assmeble the Matern precision matrix
-Qη, Mz, Kη = assemble_matern_precision(disc.dof_handler, cv, 0.1)
-η = cholesky(Qη) \ randn(size(Qη, 1))
-rhs_noise = τ_noise * (Mz * η)
+A = allocate_matrix(disc.dof_handler)
+assemble_global!(A, disc.dof_handler, cv)
 
 # Assemble the global load vector
 f = zeros(ndofs(disc.dof_handler))
@@ -394,58 +393,57 @@ assemble_load!(f, disc.dof_handler, cv, pressure)
 
 # solve the linear system 
 # solution contains the discrete values of w and theta at the nodes of the mesh
-#apply!(M, f, disc.constraint_handler)
+apply!(A, f, disc.constraint_handler)
 
 ######################################################################################
 # Constructing the prior for the structural problem
 ######################################################################################
 
-# deterministic system matrix and load
-Gsys = copy(M)
-fsys = copy(f)
+# the prior is defined by the formula:
+# Ax = f + M√(Σ)z
+# with A is the system matrix of the PDE, M is the mass matrix,
+# Σ = Q_inv is the covariance of the noise, and z is a standard normal vector.
+# This implies x ∼ N(A_inv f, A_inv M Q_inv M' A_inv')
 
-apply!(Gsys, fsys, disc.constraint_handler)
+# Assmeble the Matern precision matrix
+Q_matern, C_matern, C_inv_matern = assemble_matern_precision(disc, cv, 0.1)
 
-# prior mean
-prior_mean = Gsys \ fsys
-apply!(prior_mean, disc.constraint_handler)
+Qx = A' * C_inv_matern * Q_matern * C_inv_matern * A
+Qx = sparse(Symmetric(Qx))
 
-# inverse lumped mass
-m_lumped = vec(sum(Mz, dims=2))
-Mz_inv = spdiagm(0 => 1.0 ./ m_lumped)
+μx = A \ f
 
-# prior precision of x = (w,s,r)
-prior_precision = Symmetric((1 / τ_noise^2) * Gsys' * Mz_inv * Qη * Mz_inv * Gsys)
+x_prior = GMRF(μx, Qx)
 
+x_mean = mean(x_prior)
+x_sample = rand(x_prior)
+x_std = std(x_prior)
 ######################################################################################
 
-apply!(prior_mean, disc.constraint_handler)
-
-println("norm f = ", norm(f))
-println("rank estimate = ", rank(Matrix(M)))
-println("ndofs = ", ndofs(disc.dof_handler))
-println("cond = ", cond(Matrix(M)))
-println("max |solution| in meter = ", maximum(abs.(prior_mean)))
-
+apply!(x_mean, disc.constraint_handler)
 
 # Solve  the Poisson-type system for theta = (theta_1, theta_2)
 # using the already computed solution for s and r.
 M_θ = allocate_matrix(dh_θ)
 f_θ = zeros(ndofs(dh_θ))
 
-assemble_theta_system!(M_θ, f_θ, dh_θ, cv_θ, disc.dof_handler, cv, prior_mean)
+assemble_theta_system!(M_θ, f_θ, dh_θ, cv_θ, disc.dof_handler, cv, x_mean)
 
 apply!(M_θ, f_θ, ch_θ)
 theta_solution = M_θ \ f_θ
 apply!(theta_solution, ch_θ)
 
-# Export the discrete solution in VTK format.
-# Ferrite writes all fields stored in the DofHandler automatically.
-VTKGridFile("static_struct_v1", grid) do vtk
-    write_solution(vtk, disc.dof_handler, prior_mean)
-end
 
-# Export the reconstructed theta solution in VTK format.
-VTKGridFile("theta_reconstruction", grid) do vtk
-    write_solution(vtk, dh_θ, theta_solution)
+points = [node.x for node in grid.nodes]
+
+Ew = evaluation_matrix(disc, points; field=:w)
+w_mean_nodes = Ew * x_mean
+w_std_nodes  = Ew * x_std
+w_sample_nodes = Ew * x_sample
+
+VTKGridFile("static_struct_v1", grid) do vtk
+    write_solution(vtk, disc.dof_handler, x_mean)
+    write_node_data(vtk, w_mean_nodes, "w_mean_nodes")
+    write_node_data(vtk, w_std_nodes, "w_std_nodes")
+    write_node_data(vtk, w_sample_nodes, "w_sample_nodes")
 end
