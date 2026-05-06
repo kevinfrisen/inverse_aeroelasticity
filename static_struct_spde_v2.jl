@@ -1,6 +1,9 @@
 using Ferrite, FerriteGmsh, SparseArrays, BlockArrays, LinearAlgebra
 using GaussianMarkovRandomFields
+using Random
 using Ferrite: VTKGridFile
+
+rng = MersenneTwister(1234)
 
 # Finite element mesh of the 2D computational domain.
 # All unknowns of the structural model are discretized on this grid.
@@ -387,13 +390,13 @@ function assemble_matern_precision(dh::DofHandler, cellvalues::CellValues, cellv
         assemble!(G_assembler, celldofs(cell), Gₑ)
     end
     # sparse mass matrix
-    C = sparse(C)
-    C_inv = spdiagm(0 => 1.0 ./ diag(C))
+    C_lumped = lump_matrix(C, ip)
+    C_inv = spdiagm(0 => 1.0 ./ diag(C_lumped))
     # discrete Matérn operator
-    K = κ_matern^2 * C + G
+    K = κ_matern^2 * C_lumped + G
 
     Q = Symmetric(K' * C_inv * K)
-    return Q, C, C_inv
+    return Q, C_lumped, C_inv
 end
 
 #######################################################
@@ -411,19 +414,17 @@ function construct_prior(dh::DofHandler, cellvalues::CellValues, cellvalues_θ::
     apply!(A, f, ch)
 
     # Assmeble the Matern precision matrix
-    @time "Assemble Matern precision matrix" Q_matern, C_matern, C_inv_matern = assemble_matern_precision(dh, cv_w, cv_theta, 0.1)
+    @time "Assemble Matern precision matrix" Q_matern, C_matern, C_inv_matern = assemble_matern_precision(dh, cv_w, cv_theta, 10.0)
 
     @time "Compute prior covariance" Qx = A' * C_inv_matern * Q_matern * C_inv_matern * A
     @time "Convert to sparse matrix" Qx = Symmetric(sparse(Qx))
-    eps_Q = 1e-12 * maximum(abs.(diag(Qx)))
-    Qx = Symmetric(sparse(Qx + eps_Q * I))
 
     @time "Solve linear system" μx = A \ f
 
     @time "Create GMRF" x_prior = GMRF(μx, Qx)
 
     @time "Compute mean" x_mean = mean(x_prior)
-    @time "Compute standard deviation" x_std = std(x_prior)
+    @time "Compute standard deviation"  x_std = std(x_prior) 
 
     return x_mean, x_std
 end
