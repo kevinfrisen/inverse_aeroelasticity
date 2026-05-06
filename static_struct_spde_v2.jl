@@ -1,9 +1,6 @@
 using Ferrite, FerriteGmsh, SparseArrays, BlockArrays, LinearAlgebra
 using GaussianMarkovRandomFields
-using Random
 using Ferrite: VTKGridFile
-
-rng = MersenneTwister(1234)
 
 # Finite element mesh of the 2D computational domain.
 # All unknowns of the structural model are discretized on this grid.
@@ -25,10 +22,10 @@ addfacetset!(grid, "bottom_plate", x -> abs(x[2]) < 1.0e-6);
 
 # Define the interpolation scheme
 ip = Lagrange{RefTriangle, 2}()
-ip_theta = Lagrange{RefTriangle, 2}()
+ip_theta = Lagrange{RefTriangle, 1}()
 
 # Quadrature rule for the cell integrals in the weak form.
-qr = QuadratureRule{RefTriangle}(2);
+qr = QuadratureRule{RefTriangle}(2)
 
 # CellValues store shape functions, gradients, and integration weights
 # needed to assemble the element contributions for each field.
@@ -56,12 +53,15 @@ add!(ch, Dirichlet(:θ2, getfacetset(grid, "left_plate"), (x, t) -> 0.0))
 close!(ch)
 update!(ch, 0.0)
 
+# Parameters for the noise process
+global κ_matern = 2.0
+global τ = 5 * 1e3
 
 # Material parameters of the linear elastic model of the structural problem.
 # SI units: m, N, Pa
 global E  = 70.0e9          # Young's modulus aluminium [Pa = N/m²]
 global nu = 0.33            # Poisson ratio aluminium [-]
-global h  = 0.05            # plate thickness [m] = 50 mm
+global h  = 0.025            # plate thickness [m] = 25 mm
 global κ  = 5 / 6           # shear correction factor [-]
 
 global G  = E / (2 * (1 + nu))
@@ -72,7 +72,11 @@ global Iᵣ = h^3 / 12
 global pressure = 100.0     # Pressure in [N/m²] = [Pa] ≈ 10.2 kg/m² * 9.81 m/s²
 
 # Block id for readability
-w_block, s_block, r_block, θ1_block, θ2_block = 1, 2, 3, 4, 5
+global w_block = 1
+global s_block = 2
+global r_block = 3
+global θ1_block = 4
+global θ2_block = 5
 
 # Assemble the element matrices for the contruction of the actual system matrix.
 # The function returns the stuffness matrix for a single element
@@ -285,7 +289,7 @@ function assemble_global!(M::SparseMatrixCSC, dh::DofHandler, cellvalues::CellVa
         assemble_r_theta_relation!(Mₑ, cellvalues, cellvalues_θ)
         assemble_s_theta_relation!(Mₑ, cellvalues, cellvalues_θ)
 
-        α = 0.5
+        α = 1e-0 * D
         assemble_shear_penalty!(Mₑ, cellvalues, cellvalues_θ, α)
 
         assemble!(assembler, celldofs(cell), Mₑ)
@@ -403,33 +407,36 @@ end
 # construct the system matrix
 function construct_prior(dh::DofHandler, cellvalues::CellValues, cellvalues_θ::CellValues)
     A = allocate_matrix(dh)
-    @time "Assemble system matrix" assemble_global!(A, dh, cv_w, cv_theta)
+    @time "Assemble system matrix" assemble_global!(A, dh, cellvalues, cellvalues_θ)
 
     # Assemble the global load vector
     f = zeros(ndofs(dh))
-    @time "Assemble load vector" assemble_load!(f, dh, cv_w, pressure)
+    @time "Assemble load vector" assemble_load!(f, dh, cellvalues, pressure)
 
     # solve the linear system 
     # solution contains the discrete values of w and theta at the nodes of the mesh
     apply!(A, f, ch)
 
     # Assmeble the Matern precision matrix
-    @time "Assemble Matern precision matrix" Q_matern, C_matern, C_inv_matern = assemble_matern_precision(dh, cv_w, cv_theta, 10.0)
+    @time "Assemble Matern precision matrix" begin
+        Q_matern, _, C_inv_matern = assemble_matern_precision(dh, cellvalues, cellvalues_θ, κ_matern)
+    end 
 
-    @time "Compute prior covariance" Qx = A' * C_inv_matern * Q_matern * C_inv_matern * A
+    @time "Compute prior covariance" Qx = A' * C_inv_matern * (τ^2 * Q_matern) * C_inv_matern * A
     @time "Convert to sparse matrix" Qx = Symmetric(sparse(Qx))
 
     @time "Solve linear system" μx = A \ f
 
     @time "Create GMRF" x_prior = GMRF(μx, Qx)
-
-    @time "Compute mean" x_mean = mean(x_prior)
-    @time "Compute standard deviation"  x_std = std(x_prior) 
-
-    return x_mean, x_std
+    return x_prior
 end
     ######################################################################################
-@time "Total computation time" begin x_mean, x_std = construct_prior(dh, cv_w, cv_theta) end
+@time "Total computation time" begin
+     x_prior = construct_prior(dh, cv_w, cv_theta)
+end
+
+@time "Compute mean" x_mean = mean(x_prior)
+@time "Compute standard deviation"  x_std = std(x_prior) 
 
 println("max |w|  = ", maximum(abs.(x_mean[dof_range(dh, :w)])))
 println("max |s|  = ", maximum(abs.(x_mean[dof_range(dh, :s)])))
