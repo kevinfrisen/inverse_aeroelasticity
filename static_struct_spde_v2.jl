@@ -2,6 +2,8 @@ using Ferrite, FerriteGmsh, SparseArrays, BlockArrays, LinearAlgebra
 using GaussianMarkovRandomFields
 using Ferrite: VTKGridFile
 
+include("utils.jl")
+
 # Finite element mesh of the 2D computational domain.
 # All unknowns of the structural model are discretized on this grid.
 grid = generate_grid(Triangle, (35, 15), Vec((0.0, 0.0)), Vec((2.0, 1.0)))
@@ -366,6 +368,8 @@ function assemble_matern_precision(dh::DofHandler, cellvalues::CellValues, cellv
         fill!(Gₑ, 0.0)
         fill!(mass, 0.0)
         fill!(stiffness, 0.0)
+        fill!(mass_θ, 0.0)
+        fill!(stiffness_θ, 0.0)
 
         Ferrite.reinit!(cellvalues, cell)
         Ferrite.reinit!(cellvalues_θ, cell)
@@ -393,12 +397,14 @@ function assemble_matern_precision(dh::DofHandler, cellvalues::CellValues, cellv
         assemble!(C_assembler, celldofs(cell), Cₑ)
         assemble!(G_assembler, celldofs(cell), Gₑ)
     end
-    # sparse mass matrix
-    C_lumped = lump_matrix(C, ip)
-    C_inv = spdiagm(0 => 1.0 ./ diag(C_lumped))
+    # C_lumped is a tridiagonal mass matrix
+    C_lumped = spdiagm( -1 => diag(C, -1),
+                        0 => diag(C),
+                        1 => diag(C, 1))
+    n = size(C_lumped, 1)
+    C_inv = sparse(cholesky(Symmetric(C_lumped)) \ Matrix{Float64}(I, n, n))
     # discrete Matérn operator
     K = κ_matern^2 * C_lumped + G
-
     Q = Symmetric(K' * C_inv * K)
     return Q, C_lumped, C_inv
 end
