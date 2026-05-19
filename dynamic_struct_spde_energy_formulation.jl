@@ -4,19 +4,18 @@ using LinearAlgebra
 using Ferrite: VTKGridFile
 using GaussianMarkovRandomFields
 
-
 # ------------------------------------------------------------
 # Physical parameters
 # ------------------------------------------------------------
 κ_matern = 2.0     # range parameter of the Matérn covariance kernel
-τ = 1 * 1e-1        # noise scale 
+τ = 1 * 1e-0        # noise scale 
 Δt = 0.05          # time step size
 
 # Material parameters of the linear elastic model of the structural problem.
 # SI units: m, N, Pa
 E  = 70.0e9          # Young's modulus aluminium [Pa = N/m²]
 nu = 0.33            # Poisson ratio aluminium [-]
-h  = 0.05            # plate thickness [m] = 50 mm
+h  = 0.05            # plate thickness [m] = h * 1000 mm
 shear_correction  = 5 / 6           # shear correction factor [-]
 rho = 2700.0         # mass density of aluminium [kg/m³]
 
@@ -38,16 +37,23 @@ E_shear = shear_correction * G * h * [
 ]
 
 # Constant pressure on the whole plate surface.
-pressure_max = -100.0     # Pressure in [N/m²] = [Pa] ≈ 10.2 kg/m²
-# linearly increasing pressure over time
-function pressure_load(t)
-    return pressure_max * t
+pressure_max = -1000.0     # Pressure in [N/m²] = [Pa] ≈ 10.2 kg/m²
+
+# Define a spatially varying pressure load that is highest
+# at the top right corner and decreases towards the left bottom corner
+function pressure(x)
+    corner = Vec((2.0, 1.0))          # right upper corner of the plate
+    r = norm(x - corner)              # distance from the corner
+    r_max = norm(Vec((0.0, 0.0)) - corner)
+
+    return pressure_max * max(0.0, 1.0 - r / r_max)
 end
 
 # Geometry
 # Finite element mesh of the 2D computational domain.
 # All unknowns of the structural model are discretized on this grid.
-grid = generate_grid(Quadrilateral, (40, 20), Vec((0.0, 0.0)), Vec((2.0, 1.0)))
+#grid = generate_grid(Quadrilateral, (40, 20), Vec((0.0, 0.0)), Vec((2.0, 1.0)))
+grid = generate_grid(Quadrilateral, (10, 5), Vec((0.0, 0.0)), Vec((1.0, 0.5)))
 
 # Interpolation and quadrature
 ip = Lagrange{RefQuadrilateral, 1}()
@@ -245,8 +251,7 @@ function assemble_internal_energy(
 end
 
 # Assemble the load vector for the Mindlin plate problem
-function assemble_load(
-    dh, cellvalues, pressure)
+function assemble_load(dh, cellvalues)
 
     # Allocate the load vector f
     f = zeros(ndofs(dh))
@@ -255,16 +260,19 @@ function assemble_load(
     for cell in CellIterator(dh)
         reinit!(cellvalues, cell)
         dofs = celldofs(cell)
+        cell_coordinates = getcoordinates(cell)
 
         # Load vector: pressure acts only on w
         for q_point in 1:getnquadpoints(cellvalues)
+            x = spatial_coordinate(cellvalues, q_point, cell_coordinates)
+            p = pressure(x)
             dΩ = getdetJdV(cellvalues, q_point)
 
             for i in 1:getnbasefunctions(cellvalues)
                 Ni = shape_value(cellvalues, q_point, i)
                 iw = w_range[i]
 
-                f[dofs[iw]] += Ni * pressure * dΩ
+                f[dofs[iw]] += Ni * p * dΩ
             end
         end
     end
@@ -320,14 +328,12 @@ function assemble_matern_precision(dh::DofHandler, cellvalues::CellValues, κ_ma
                     mass_ij = Ni * Nj * dΩ
                     stiff_ij = dot(∇Ni, ∇Nj) * dΩ
 
-                    for row_range in field_ranges
-                        for col_range in field_ranges
-                            row = row_range[i]
-                            col = col_range[j]
+                    for field_range in field_ranges
+                        row = field_range[i]
+                        col = field_range[j]
 
-                            Cₑ[row, col] += mass_ij
-                            Gₑ[row, col] += stiff_ij
-                        end
+                        Cₑ[row, col] += mass_ij
+                        Gₑ[row, col] += stiff_ij
                     end
                 end
             end
@@ -344,7 +350,7 @@ function assemble_matern_precision(dh::DofHandler, cellvalues::CellValues, κ_ma
     # discrete Matérn operator
     K = κ_matern^2 * C_lumped + G
     Q = Symmetric(K' * C_inv * K)
-    return Q, C_lumped, C_inv
+    return Q, C_inv
 end
 
 
@@ -352,41 +358,82 @@ end
 # Solve
 ###########################################################################
 
+function precision_sanitiy_check(Q, mu)
+    # Sanity check for the precision matrix of the Matérn prior
+    is_symmetric = issymmetric(Q)
+    λ = eigvals(Symmetric(Matrix(Q)))
+
+    all_positive = all(λ .> 0)
+    min_eigenvalue = minimum(λ)
+
+    println("symmetric: ", is_symmetric)
+    println("all eigenvalues > 0: ", all_positive)
+    println("smallest eigenvalue: ", min_eigenvalue)
+
+    matern_gmrf = GMRF(mu, Q)
+    matern_var = GaussianMarkovRandomFields.var(matern_gmrf)
+    print("Min Matern prior variance: ", minimum(matern_var), "\n")
+    
+end
+
+
 function solve_dynamic_problem(dh, cv_b, cv_s, E_bending, E_shear, rho, h, Δt, ch, grid)
     @time "Build system matrices" begin
         K = assemble_internal_energy(dh, cv_b, cv_s, E_bending, E_shear)
         M = 1 / Δt^2 .* assemble_kinetic_energy_matrix(dh, cv_b, rho, h)
     end
 
+    #λ = eigvals(Symmetric(Matrix(K)))
+    #println("Eigenvalues: ", λ)
+
     @time "Build Matern matrices" begin
-        Q_matern, _, C_inv_matern = assemble_matern_precision(dh, cv_b, κ_matern)
+        Q_matern, C_inv_matern = assemble_matern_precision(dh, cv_b, κ_matern)
     end 
 
+    precision_sanitiy_check(Q_matern, zeros(ndofs(dh)))
+
+    # Build the matrix for the next time step
+    LHS = M + K
+
+    #println("Is spd? ", isposdef(Symmetric(LHS)))
+    #λ = eigvals(Symmetric(Matrix(LHS)))
+    #println("Eigenvalues: ", λ)
+
+    # Initial conditions: start at rest
     u_last = zeros(ndofs(dh))
     u_current = zeros(ndofs(dh))
 
-    LHS = M + K
-
     @time "Solve the dynamic problem" begin
-        for i in 1:20
+        for i in 1:10
             println("Time step $i")
 
-            #f_next = assemble_load(dh, cv_b, pressure_load(i * Δt))
-            f_next = assemble_load(dh, cv_b, pressure_max)
+            f_next = assemble_load(dh, cv_b)
             rhs = f_next + M * (2 * u_current - u_last)
 
             A = copy(LHS)
             apply!(A, rhs, ch)
 
+            #println("Is spd? ", isposdef(Symmetric(A)))
+            #λ = eigvals(Symmetric(Matrix(A)))
+            #println("Eigenvalues: ", λ)
+
+            # Comupte the mean
             u_next = A \ rhs
 
-            Qu = A' * C_inv_matern' * (sqrt(τ^2) * Q_matern) * C_inv_matern * A
-            Qu = Symmetric(sparse(Qu))
+            # Compute the precision
+            Qu = Symmetric(τ^2 * A' * C_inv_matern' * Q_matern * C_inv_matern * A)
+
+            #λ = eigvals(Symmetric(Matrix(Qu)))
+            #println("Eigenvalues: ", λ)
+
+            #precision_sanitiy_check(Qu, u_next)
 
             u_prior = GMRF(u_next, Qu)
 
             @time "  Compute mean" u_mean = mean(u_prior)
-            @time "  Compute standard deviation"  u_std = std(u_prior) 
+            @time "  Compute standard deviation" begin
+                u_std = GaussianMarkovRandomFields.std(u_prior)
+            end
 
             u_last = copy(u_current)
             u_current = copy(u_next)
@@ -398,9 +445,9 @@ function solve_dynamic_problem(dh, cv_b, cv_s, E_bending, E_shear, rho, h, Δt, 
             VTKGridFile("results/dynamic_mindlin_plate_std_$i", grid) do vtk
                 write_solution(vtk, dh, u_std)
             end
-                    end
-                end
-            end
+        end
+    end
+end
 
 solve_dynamic_problem(
     dh, cv_b, cv_s, E_bending, E_shear,
