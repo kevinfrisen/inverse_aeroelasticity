@@ -8,14 +8,14 @@ using GaussianMarkovRandomFields
 # Physical parameters
 # ------------------------------------------------------------
 κ_matern = 2.0     # range parameter of the Matérn covariance kernel
-τ = 1 * 1e-0        # noise scale 
-Δt = 0.05          # time step size
+τ = 1 * 1e-1        # noise scale 
+Δt = 0.01          # time step size
 
 # Material parameters of the linear elastic model of the structural problem.
 # SI units: m, N, Pa
 E  = 70.0e9          # Young's modulus aluminium [Pa = N/m²]
 nu = 0.33            # Poisson ratio aluminium [-]
-h  = 0.05            # plate thickness [m] = h * 1000 mm
+h  = 0.03            # plate thickness [m] = h * 1000 mm
 shear_correction  = 5 / 6           # shear correction factor [-]
 rho = 2700.0         # mass density of aluminium [kg/m³]
 
@@ -46,14 +46,14 @@ function pressure(x)
     r = norm(x - corner)              # distance from the corner
     r_max = norm(Vec((0.0, 0.0)) - corner)
 
-    return pressure_max * max(0.0, 1.0 - r / r_max)
+    return pressure_max #* max(0.0, 1.0 - r / r_max)
 end
 
 # Geometry
 # Finite element mesh of the 2D computational domain.
 # All unknowns of the structural model are discretized on this grid.
-#grid = generate_grid(Quadrilateral, (40, 20), Vec((0.0, 0.0)), Vec((2.0, 1.0)))
-grid = generate_grid(Quadrilateral, (10, 5), Vec((0.0, 0.0)), Vec((1.0, 0.5)))
+grid = generate_grid(Quadrilateral, (40, 20), Vec((0.0, 0.0)), Vec((2.0, 1.0)))
+#grid = generate_grid(Quadrilateral, (10, 5), Vec((0.0, 0.0)), Vec((1.0, 0.5)))
 
 # Interpolation and quadrature
 ip = Lagrange{RefQuadrilateral, 1}()
@@ -346,11 +346,12 @@ function assemble_matern_precision(dh::DofHandler, cellvalues::CellValues, κ_ma
     lumped_diag = vec(sum(C, dims=2))
     C_lumped = spdiagm(0 => lumped_diag)
     C_inv = spdiagm(0 => 1.0 ./ lumped_diag)
+    C_inv_sqrt = spdiagm(0 => 1.0 ./ sqrt.(lumped_diag))
 
     # discrete Matérn operator
     K = κ_matern^2 * C_lumped + G
-    Q = Symmetric(K' * C_inv * K)
-    return Q, C_inv
+    #Q = Symmetric(K' * C_inv * K)
+    return C_inv, K, C_inv_sqrt
 end
 
 
@@ -387,15 +388,43 @@ function solve_dynamic_problem(dh, cv_b, cv_s, E_bending, E_shear, rho, h, Δt, 
     #println("Eigenvalues: ", λ)
 
     @time "Build Matern matrices" begin
-        Q_matern, C_inv_matern = assemble_matern_precision(dh, cv_b, κ_matern)
+        C_inv_matern, K_matern, C_inv_sqrt = assemble_matern_precision(dh, cv_b, κ_matern)
     end 
-
-    precision_sanitiy_check(Q_matern, zeros(ndofs(dh)))
 
     # Build the matrix for the next time step
     LHS = M + K
+    A = copy(LHS)
+    apply!(A, ch)
 
-    #println("Is spd? ", isposdef(Symmetric(LHS)))
+    # Compute the precision
+    Q_matern = Symmetric(K_matern' * C_inv_matern * K_matern)
+    Qu = τ^2 * A' * C_inv_matern' * Q_matern * C_inv_matern * A
+    Qu = Symmetric(0.5 * (Qu + Qu') )  # ensure symmetry
+
+    #println("Is C_inv_matern symmetric? ", issymmetric(C_inv_matern))
+    #B = abs(τ) * C_inv_sqrt * K_matern * C_inv_matern * A
+    #Qu = Symmetric(B' * B)
+
+    λ = eigvals(Symmetric(Matrix(Qu)))
+    λ_min = minimum(λ)
+    λ_max = maximum(abs.(λ))
+
+    jitter = max(0.0, -λ_min) + 1e-14 * λ_max
+
+    Qu = Symmetric(sparse(Qu) + jitter * I)
+
+
+    println("Is Qu spd? ", isposdef(Qu))
+    λ = eigvals(Symmetric(Matrix(Qu)))
+    println("min eig Qu = ", minimum(λ))
+    println("max eig Qu = ", maximum(λ))
+    println("relative min = ", minimum(λ) / maximum(abs.(λ)))
+
+    #println("Is C_inv_matern spd? ", isposdef(C_inv_matern))
+    #λ = eigvals(Matrix(C_inv_matern))
+    #println("Eigenvalues: ", λ)
+
+    #println("Is LHS spd? ", isposdef(Symmetric(LHS)))
     #λ = eigvals(Symmetric(Matrix(LHS)))
     #println("Eigenvalues: ", λ)
 
@@ -409,24 +438,16 @@ function solve_dynamic_problem(dh, cv_b, cv_s, E_bending, E_shear, rho, h, Δt, 
 
             f_next = assemble_load(dh, cv_b)
             rhs = f_next + M * (2 * u_current - u_last)
+            apply!(rhs, ch)
 
-            A = copy(LHS)
-            apply!(A, rhs, ch)
-
-            #println("Is spd? ", isposdef(Symmetric(A)))
+            #println("Is A spd? ", isposdef(Symmetric(A)))
             #λ = eigvals(Symmetric(Matrix(A)))
             #println("Eigenvalues: ", λ)
 
             # Comupte the mean
             u_next = A \ rhs
 
-            # Compute the precision
-            Qu = Symmetric(τ^2 * A' * C_inv_matern' * Q_matern * C_inv_matern * A)
-
-            #λ = eigvals(Symmetric(Matrix(Qu)))
-            #println("Eigenvalues: ", λ)
-
-            #precision_sanitiy_check(Qu, u_next)
+            precision_sanitiy_check(Qu, u_next)
 
             u_prior = GMRF(u_next, Qu)
 
