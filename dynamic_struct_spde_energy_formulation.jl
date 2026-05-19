@@ -13,28 +13,24 @@ using GaussianMarkovRandomFields
 
 # Material parameters of the linear elastic model of the structural problem.
 # SI units: m, N, Pa
-E  = 70.0e9          # Young's modulus aluminium [Pa = N/m²]
-nu = 0.33            # Poisson ratio aluminium [-]
-h  = 0.03            # plate thickness [m] = h * 1000 mm
-shear_correction  = 5 / 6           # shear correction factor [-]
-rho = 2700.0         # mass density of aluminium [kg/m³]
+struct Material
+    E::Float64                  # Young's modulus [Pa = N/m²] 
+    nu::Float64                 # Poisson ratio [-]
+    h::Float64                  # plate thickness [m]
+    shear_correction::Float64   # shear correction factor [-]
+    rho::Float64                # mass density [kg/m³]
+    D::Float64                  # bending stiffness [N·m]
+    G::Float64                  # shear modulus [Pa]
+    Iᵣ::Float64
 
-G  = E / (2 * (1 + nu))
-D  = E * h^3 / (12 * (1 - nu^2))
-Iᵣ = h^3 / 12
-
-# Bending stiffness matrix
-E_bending = D * [
-    1.0  nu   0.0
-    nu   1.0  0.0
-    0.0  0.0  (1 - nu) / 2
-]
-
-# Shear stiffness matrix
-E_shear = shear_correction * G * h * [
-    1.0  0.0
-    0.0  1.0
-]
+    function Material(E, nu, h, rho)
+        shear_correction  = 5 / 6
+        G  = E / (2 * (1 + nu))
+        D  = E * h^3 / (12 * (1 - nu^2))
+        Iᵣ = h^3 / 12
+        new(E, nu, h, shear_correction, rho, D, G, Iᵣ)
+    end
+end
 
 # Constant pressure on the whole plate surface.
 pressure_max = -1000.0     # Pressure in [N/m²] = [Pa] ≈ 10.2 kg/m²
@@ -46,7 +42,8 @@ function pressure(x)
     r = norm(x - corner)              # distance from the corner
     r_max = norm(Vec((0.0, 0.0)) - corner)
 
-    return pressure_max #* max(0.0, 1.0 - r / r_max)
+    return pressure_max
+    #return pressure_max * max(0.0, 1.0 - r / r_max)
 end
 
 # Geometry
@@ -162,7 +159,7 @@ end
 # The translational inertia of w is weighted by rho * h, while the rotational
 # inertias of theta1 and theta2 are weighted by rho * h^3 / 12.
 # This is a block diagonal mass matrix
-function assemble_kinetic_energy_matrix(dh, cellvalues, rho, h)
+function assemble_kinetic_energy_matrix(dh, cellvalues, material)
     M = allocate_matrix(dh)
     assembler = start_assemble(M)
 
@@ -173,8 +170,8 @@ function assemble_kinetic_energy_matrix(dh, cellvalues, rho, h)
     theta1_range = dof_range(dh, :theta1)
     theta2_range = dof_range(dh, :theta2)
 
-    translational_mass = rho * h
-    rotational_mass    = rho * h^3 / 12
+    translational_mass = material.rho * material.h
+    rotational_mass    = material.rho * material.h^3 / 12
 
     for cell in CellIterator(dh)
         fill!(Mₑ, 0.0)
@@ -360,7 +357,7 @@ end
 ###########################################################################
 
 function precision_sanitiy_check(Q, mu)
-    # Sanity check for the precision matrix of the Matérn prior
+    # Sanity check for the precision matrix
     is_symmetric = issymmetric(Q)
     λ = eigvals(Symmetric(Matrix(Q)))
 
@@ -371,17 +368,31 @@ function precision_sanitiy_check(Q, mu)
     println("all eigenvalues > 0: ", all_positive)
     println("smallest eigenvalue: ", min_eigenvalue)
 
-    matern_gmrf = GMRF(mu, Q)
-    matern_var = GaussianMarkovRandomFields.var(matern_gmrf)
-    print("Min Matern prior variance: ", minimum(matern_var), "\n")
+    gmrf = GMRF(mu, Q)
+    var = GaussianMarkovRandomFields.var(gmrf)
+    print("Min prior variance: ", minimum(var), "\n")
     
 end
 
 
-function solve_dynamic_problem(dh, cv_b, cv_s, E_bending, E_shear, rho, h, Δt, ch, grid)
+function solve_dynamic_problem(dh, cv_b, cv_s, material, Δt, ch, grid)
+
+    # Bending stiffness matrix
+    E_bending = material.D * [
+        1.0         material.nu 0.0
+        material.nu 1.0         0.0
+        0.0         0.0         (1 - material.nu) / 2
+    ]
+
+    # Shear stiffness matrix
+    E_shear = material.shear_correction * material.G * material.h * [
+        1.0  0.0
+        0.0  1.0
+    ]
+
     @time "Build system matrices" begin
         K = assemble_internal_energy(dh, cv_b, cv_s, E_bending, E_shear)
-        M = 1 / Δt^2 .* assemble_kinetic_energy_matrix(dh, cv_b, rho, h)
+        M = 1 / Δt^2 .* assemble_kinetic_energy_matrix(dh, cv_b, material)
     end
 
     #λ = eigvals(Symmetric(Matrix(K)))
@@ -397,28 +408,27 @@ function solve_dynamic_problem(dh, cv_b, cv_s, E_bending, E_shear, rho, h, Δt, 
     apply!(A, ch)
 
     # Compute the precision
-    Q_matern = Symmetric(K_matern' * C_inv_matern * K_matern)
-    Qu = τ^2 * A' * C_inv_matern' * Q_matern * C_inv_matern * A
-    Qu = Symmetric(0.5 * (Qu + Qu') )  # ensure symmetry
+    #Q_matern = Symmetric(K_matern' * C_inv_matern * K_matern)
+    #Qu = τ^2 * A' * C_inv_matern' * Q_matern * C_inv_matern * A
+    #Qu = Symmetric(0.5 * (Qu + Qu') )  # ensure symmetry
 
     #println("Is C_inv_matern symmetric? ", issymmetric(C_inv_matern))
-    #B = abs(τ) * C_inv_sqrt * K_matern * C_inv_matern * A
-    #Qu = Symmetric(B' * B)
+    B = abs(τ) * C_inv_sqrt * K_matern * C_inv_matern * A
+    Qu = Symmetric(B' * B)
 
     λ = eigvals(Symmetric(Matrix(Qu)))
     λ_min = minimum(λ)
     λ_max = maximum(abs.(λ))
-
     jitter = max(0.0, -λ_min) + 1e-14 * λ_max
 
     Qu = Symmetric(sparse(Qu) + jitter * I)
 
 
-    println("Is Qu spd? ", isposdef(Qu))
-    λ = eigvals(Symmetric(Matrix(Qu)))
-    println("min eig Qu = ", minimum(λ))
-    println("max eig Qu = ", maximum(λ))
-    println("relative min = ", minimum(λ) / maximum(abs.(λ)))
+    #println("Is Qu spd? ", isposdef(Qu))
+    #λ = eigvals(Symmetric(Matrix(Qu)))
+    #println("min eig Qu = ", minimum(λ))
+    #println("max eig Qu = ", maximum(λ))
+    #println("relative min = ", minimum(λ) / maximum(abs.(λ)))
 
     #println("Is C_inv_matern spd? ", isposdef(C_inv_matern))
     #λ = eigvals(Matrix(C_inv_matern))
@@ -447,7 +457,7 @@ function solve_dynamic_problem(dh, cv_b, cv_s, E_bending, E_shear, rho, h, Δt, 
             # Comupte the mean
             u_next = A \ rhs
 
-            precision_sanitiy_check(Qu, u_next)
+            #precision_sanitiy_check(Qu, u_next)
 
             u_prior = GMRF(u_next, Qu)
 
@@ -470,7 +480,9 @@ function solve_dynamic_problem(dh, cv_b, cv_s, E_bending, E_shear, rho, h, Δt, 
     end
 end
 
+# Start the dynamic simulation
+h = 0.09
+aluminium = Material(70.0e9, 0.33, h, 2700.0)
 solve_dynamic_problem(
-    dh, cv_b, cv_s, E_bending, E_shear,
-    rho, h, Δt, ch, grid
+    dh, cv_b, cv_s, aluminium, Δt, ch, grid
 )
