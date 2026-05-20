@@ -4,12 +4,29 @@ using LinearAlgebra
 using Ferrite: VTKGridFile
 using GaussianMarkovRandomFields
 
-# ------------------------------------------------------------
-# Physical parameters
-# ------------------------------------------------------------
+###########################################################################
+# Parameters for the SPDE prior
+###########################################################################
 κ_matern = 2.0     # range parameter of the Matérn covariance kernel
 τ = 1 * 1e-1        # noise scale 
-Δt = 0.01          # time step size
+
+# Constant pressure on the whole plate surface.
+pressure_max = -1000.0     # Pressure in [N/m²] = [Pa] ≈ 10.2 kg/m²
+
+# Define a spatially varying pressure load that is highest
+# at the top right corner and decreases towards the left bottom corner
+function pressure(x)
+    corner = Vec((2.0, 1.0))          # right upper corner of the plate
+    r = norm(x - corner)              # distance from the corner
+    r_max = norm(Vec((0.0, 0.0)) - corner)
+
+    return pressure_max
+    #return pressure_max * max(0.0, 1.0 - r / r_max)
+end
+
+###########################################################################
+# Material
+###########################################################################
 
 # Material parameters of the linear elastic model of the structural problem.
 # SI units: m, N, Pa
@@ -32,62 +49,72 @@ struct Material
     end
 end
 
-# Constant pressure on the whole plate surface.
-pressure_max = -1000.0     # Pressure in [N/m²] = [Pa] ≈ 10.2 kg/m²
+###########################################################################
+# Geometry
+###########################################################################
 
-# Define a spatially varying pressure load that is highest
-# at the top right corner and decreases towards the left bottom corner
-function pressure(x)
-    corner = Vec((2.0, 1.0))          # right upper corner of the plate
-    r = norm(x - corner)              # distance from the corner
-    r_max = norm(Vec((0.0, 0.0)) - corner)
+# Defines a structure to hold the geometric and discretization information of the plate problem.
+struct PlateDiscretization
+    length::Float64
+    width::Float64
+    grid::Grid
+    interpolation::Lagrange
+    qr_shear::QuadratureRule
+    qr_bending::QuadratureRule
+    cellvalues_bending::CellValues
+    cellvalues_shear::CellValues
+    dh::DofHandler
+    ch::ConstraintHandler
 
-    return pressure_max
-    #return pressure_max * max(0.0, 1.0 - r / r_max)
+    function PlateDiscretization(length::Float64, width::Float64)
+        # Finite element mesh of the 2D computational domain.
+        # All unknowns of the structural model are discretized on this grid.
+        grid = generate_grid(Quadrilateral, (40, 20), Vec((0.0, 0.0)), Vec((2.0, 1.0)))
+
+        # Interpolation and quadrature
+        interpolation = Lagrange{RefQuadrilateral, 1}()
+
+        # Full integration for bending
+        qr_bending = QuadratureRule{RefQuadrilateral}(2)
+
+        # Reduced integration for shear, helps against shear locking
+        qr_shear = QuadratureRule{RefQuadrilateral}(1)
+
+        cellvalues_bending = CellValues(qr_bending, interpolation)
+        cellvalues_shear = CellValues(qr_shear, interpolation)
+
+        # Discrete approximation spaces for the structural unknowns:
+        # w      = vertical displacement
+        # theta  = rotation variable = (θ₁, θ₂)
+        dh = DofHandler(grid)
+
+        add!(dh, :w,  interpolation)
+        add!(dh, :theta1, interpolation)
+        add!(dh, :theta2, interpolation)
+
+        close!(dh)
+
+        # Constraints for essential boundary conditions.
+        # Each condition should match one physical constraint from the derivation.
+        # θ = w = 0 at the left side => mounted on the wall
+        ch = ConstraintHandler(dh)
+
+        left = getfacetset(grid, "left")
+
+        add!(ch, Dirichlet(:w,  left, (x, t) -> 0.0))
+        add!(ch, Dirichlet(:theta1, left, (x, t) -> 0.0))
+        add!(ch, Dirichlet(:theta2, left, (x, t) -> 0.0))
+
+        close!(ch)
+        update!(ch, 0.0)
+
+        new(length, width, grid, interpolation, qr_shear, qr_bending, cellvalues_bending, cellvalues_shear, dh, ch)
+    end
 end
 
-# Geometry
-# Finite element mesh of the 2D computational domain.
-# All unknowns of the structural model are discretized on this grid.
-grid = generate_grid(Quadrilateral, (40, 20), Vec((0.0, 0.0)), Vec((2.0, 1.0)))
-#grid = generate_grid(Quadrilateral, (10, 5), Vec((0.0, 0.0)), Vec((1.0, 0.5)))
-
-# Interpolation and quadrature
-ip = Lagrange{RefQuadrilateral, 1}()
-
-# Full integration for bending
-qr_b = QuadratureRule{RefQuadrilateral}(2)
-
-# Reduced integration for shear, helps against shear locking
-qr_s = QuadratureRule{RefQuadrilateral}(1)
-
-cv_b = CellValues(qr_b, ip)
-cv_s = CellValues(qr_s, ip)
-
-# Discrete approximation spaces for the structural unknowns:
-# w      = vertical displacement
-# theta  = rotation variable = (θ₁, θ₂)
-dh = DofHandler(grid)
-
-add!(dh, :w,  ip)
-add!(dh, :theta1, ip)
-add!(dh, :theta2, ip)
-
-close!(dh)
-
-# Constraints for essential boundary conditions.
-# Each condition should match one physical constraint from the derivation.
-# θ = w = 0 at the left side => mounted on the wall
-ch = ConstraintHandler(dh)
-
-left = getfacetset(grid, "left")
-
-add!(ch, Dirichlet(:w,  left, (x, t) -> 0.0))
-add!(ch, Dirichlet(:theta1, left, (x, t) -> 0.0))
-add!(ch, Dirichlet(:theta2, left, (x, t) -> 0.0))
-
-close!(ch)
-update!(ch, 0.0)
+###########################################################################
+# Definition of the assembler routines for the dynamic structural problem
+###########################################################################
 
 # Assemble the B matrices for bending and shear
 # The B matrices map the nodal dofs to the shear strains of the quadrature point,
@@ -375,7 +402,7 @@ function precision_sanitiy_check(Q, mu)
 end
 
 
-function solve_dynamic_problem(dh, cv_b, cv_s, material, Δt, ch, grid)
+function solve_dynamic_problem(plate::PlateDiscretization, material::Material, Δt::Real)
 
     # Bending stiffness matrix
     E_bending = material.D * [
@@ -391,83 +418,60 @@ function solve_dynamic_problem(dh, cv_b, cv_s, material, Δt, ch, grid)
     ]
 
     @time "Build system matrices" begin
-        K = assemble_internal_energy(dh, cv_b, cv_s, E_bending, E_shear)
-        M = 1 / Δt^2 .* assemble_kinetic_energy_matrix(dh, cv_b, material)
+        K = assemble_internal_energy(plate.dh, plate.cellvalues_bending, plate.cellvalues_shear, E_bending, E_shear)
+        M = 1 / Δt^2 .* assemble_kinetic_energy_matrix(plate.dh, plate.cellvalues_bending, material)
     end
 
-    #λ = eigvals(Symmetric(Matrix(K)))
-    #println("Eigenvalues: ", λ)
-
     @time "Build Matern matrices" begin
-        C_inv_matern, K_matern, C_inv_sqrt = assemble_matern_precision(dh, cv_b, κ_matern)
+        C_inv_matern, K_matern, C_inv_sqrt = assemble_matern_precision(plate.dh, plate.cellvalues_bending, κ_matern)
     end 
 
     # Build the matrix for the next time step
     LHS = M + K
     A = copy(LHS)
-    apply!(A, ch)
+    apply!(A, plate.ch)
 
     # Compute the precision
-    #Q_matern = Symmetric(K_matern' * C_inv_matern * K_matern)
-    #Qu = τ^2 * A' * C_inv_matern' * Q_matern * C_inv_matern * A
-    #Qu = Symmetric(0.5 * (Qu + Qu') )  # ensure symmetry
-
-    #println("Is C_inv_matern symmetric? ", issymmetric(C_inv_matern))
     B = abs(τ) * C_inv_sqrt * K_matern * C_inv_matern * A
     Qu = Symmetric(B' * B)
 
-    λ = eigvals(Symmetric(Matrix(Qu)))
-    λ_min = minimum(λ)
-    λ_max = maximum(abs.(λ))
-    jitter = max(0.0, -λ_min) + 1e-14 * λ_max
+    # Check if Qu is not positive definite, and if not, add jitter to the diagonal
+    if !isposdef(Qu)
+        λ = eigvals(Symmetric(Matrix(Qu)))
+        λ_min = minimum(λ)
+        λ_max = maximum(abs.(λ))
+        jitter = max(0.0, -λ_min) + 1e-14 * λ_max
 
-    Qu = Symmetric(sparse(Qu) + jitter * I)
-
-
-    #println("Is Qu spd? ", isposdef(Qu))
-    #λ = eigvals(Symmetric(Matrix(Qu)))
-    #println("min eig Qu = ", minimum(λ))
-    #println("max eig Qu = ", maximum(λ))
-    #println("relative min = ", minimum(λ) / maximum(abs.(λ)))
-
-    #println("Is C_inv_matern spd? ", isposdef(C_inv_matern))
-    #λ = eigvals(Matrix(C_inv_matern))
-    #println("Eigenvalues: ", λ)
-
-    #println("Is LHS spd? ", isposdef(Symmetric(LHS)))
-    #λ = eigvals(Symmetric(Matrix(LHS)))
-    #println("Eigenvalues: ", λ)
+        Qu = Symmetric(sparse(Qu) + jitter * I)
+    end
 
     # Initial conditions: start at rest
-    u_last = zeros(ndofs(dh))
-    u_current = zeros(ndofs(dh))
+    u_last = zeros(ndofs(plate.dh))
+    u_current = zeros(ndofs(plate.dh))
 
+    u_prior = nothing
     @time "Solve the dynamic problem" begin
         for i in 1:10
             println("Time step $i")
 
-            f_next = assemble_load(dh, cv_b)
+            f_next = assemble_load(plate.dh, plate.cellvalues_bending)
             rhs = f_next + M * (2 * u_current - u_last)
-            apply!(rhs, ch)
-
-            #println("Is A spd? ", isposdef(Symmetric(A)))
-            #λ = eigvals(Symmetric(Matrix(A)))
-            #println("Eigenvalues: ", λ)
+            apply!(rhs, plate.ch)
 
             # Comupte the mean
             u_next = A \ rhs
 
-            #precision_sanitiy_check(Qu, u_next)
-
             u_prior = GMRF(u_next, Qu)
 
+            u_last = copy(u_current)
+            u_current = copy(u_next)
+
+            # Save the mean and standard deviation for visualization
+            #=
             @time "  Compute mean" u_mean = mean(u_prior)
             @time "  Compute standard deviation" begin
                 u_std = GaussianMarkovRandomFields.std(u_prior)
             end
-
-            u_last = copy(u_current)
-            u_current = copy(u_next)
 
             VTKGridFile("results/dynamic_mindlin_plate_mean_$i", grid) do vtk
                 write_solution(vtk, dh, u_mean)
@@ -476,13 +480,23 @@ function solve_dynamic_problem(dh, cv_b, cv_s, material, Δt, ch, grid)
             VTKGridFile("results/dynamic_mindlin_plate_std_$i", grid) do vtk
                 write_solution(vtk, dh, u_std)
             end
+            =#
         end
     end
+
+    return u_prior
 end
 
-# Start the dynamic simulation
-h = 0.09
+
+Δt = 0.01          # time step size
+h = 0.035
 aluminium = Material(70.0e9, 0.33, h, 2700.0)
+plate = PlateDiscretization(2.0, 1.0)
+
+# Start the dynamic simulation
 solve_dynamic_problem(
-    dh, cv_b, cv_s, aluminium, Δt, ch, grid
+    plate,
+    aluminium,
+    Δt,
 )
+
