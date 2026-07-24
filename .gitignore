@@ -1,0 +1,48 @@
+# Generated simulation results
+/results/
+
+# Temporary test and diagnostic files
+/test/tmp_*
+*.jls
+*.tmp
+*.bak
+*.log
+*~
+
+# Julia-generated files
+/LocalPreferences.toml
+/JuliaSysimage.*
+/sysimage.*
+*.ji
+*.cov
+*.mem
+
+# Coverage
+/coverage/
+lcov.info
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini/Manifest.toml
+/Project.toml
