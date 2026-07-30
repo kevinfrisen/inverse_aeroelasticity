@@ -1,6 +1,7 @@
 using ForwardDiff
 using GaussianMarkovRandomFields
 using LinearAlgebra
+using LinearMaps
 using Random
 using SparseArrays
 

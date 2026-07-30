@@ -1,28 +1,83 @@
 
-function distance(u::AbstractVector, u_ref::AbstractVector, problem::StructuralProblem)
-    field_errors = relative_field_errors(u, u_ref, problem)
-    return field_errors.w
+const DEFAULT_FIELD_DISTANCE_WEIGHTS = (
+    w=1.0,
+    theta1=0.0,
+    theta2=0.0,
+)
+
+function relative_field_errors(
+    u::AbstractVector,
+    u_ref::AbstractVector,
+    model::StructuralModel,
+)
+    length(u) == length(u_ref) ||
+        throw(DimensionMismatch("State and reference must have the same length.",))
+    length(u) == spatial_dimension(model) ||
+        throw(DimensionMismatch("State length does not match the structural model.",))
+
+    w_dofs, theta1_dofs, theta2_dofs = field_dof_indices(model.plate.dh)
+
+    function relative_error(dofs)
+        field = view(u, dofs)
+        reference_field = view(u_ref, dofs)
+
+        return norm(field .- reference_field, 1) / norm(reference_field, 1)
+    end
+
+    return (
+        w=relative_error(w_dofs),
+        theta1=relative_error(theta1_dofs),
+        theta2=relative_error(theta2_dofs),
+    )
+end
+
+function distance(
+    u::AbstractVector,
+    u_ref::AbstractVector,
+    model::StructuralModel;
+    weights=DEFAULT_FIELD_DISTANCE_WEIGHTS,
+)
+    all(weight -> isfinite(weight) && weight >= 0, weights) ||
+        throw(ArgumentError(
+            "Field-distance weights must be finite and non-negative.",
+        ))
+
+    field_errors = relative_field_errors(u, u_ref, model)
+    return (
+        weights.w * field_errors.w +
+        weights.theta1 * field_errors.theta1 +
+        weights.theta2 * field_errors.theta2
+    )
 end
 
 function trajectory_distance(
-    u_trajectory::AbstractVector{<:AbstractVector},
-    u_ref_trajectory::AbstractVector{<:AbstractVector},
-    problem::StructuralProblem;
+    trajectory::AbstractMatrix,
+    reference::AbstractMatrix,
 )
-    length(u_trajectory) == length(u_ref_trajectory) ||
+    size(trajectory) == size(reference) ||
         throw(DimensionMismatch(
-            "Trajectory and reference must have the same number of time steps.", ))
-    isempty(u_trajectory) &&
-        throw(ArgumentError("The trajectories must not be empty."))
+            "Observation trajectories must have equal sizes.",
+        ))
+    size(trajectory, 2) >= 1 ||
+        throw(ArgumentError(
+            "Observation trajectories must not be empty.",
+        ))
 
-    distances_by_time = [
-        distance(
-            u_trajectory[step],
-            u_ref_trajectory[step],
-            problem;
-        )
-        for step in eachindex(u_trajectory)
-    ]
+    L1_norm = 1
+    distance = sum(
+        begin
+            observed = view(trajectory, :, step)
+            expected = view(reference, :, step)
+            norm(observed .- expected, L1_norm)
+        end
+        for step in axes(trajectory, 2)
+    )
+    normalizer = sum(
+        begin
+            norm(view(reference, :, step), L1_norm)
+        end
+        for step in axes(reference, 2)
+    )
 
-    return problem.Δt * sum(distances_by_time)
+    return distance / normalizer
 end

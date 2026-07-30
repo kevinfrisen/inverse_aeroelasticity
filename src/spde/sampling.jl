@@ -1,19 +1,3 @@
-function _space_time_block_structure(
-    mean::AbstractVector,
-    model::StructuralSPDEModel,
-)
-    structural = model.structural
-    n_full = spatial_dimension(structural)
-    n_free = length(structural.free_dofs)
-    block_size = 2 * n_free
-    length(mean) % block_size == 0 ||
-        throw(DimensionMismatch(
-            "Mean does not contain complete time blocks.",
-        ))
-    n_steps = length(mean) ÷ block_size
-    return (; n_full, n_free, block_size, n_steps)
-end
-
 function _store_displacement!(
     trajectories,
     state_deviation,
@@ -43,7 +27,7 @@ This method is intended for primal floating-point precision roots.
 """
 function sample_displacement_trajectory(
     mean::AbstractVector,
-    root::SparseMatrixCSC,
+    precision_root::SparseMatrixCSC,
     model::StructuralSPDEModel,
     n_samples::Integer=1;
     rng::AbstractRNG=Random.default_rng(),
@@ -55,23 +39,23 @@ function sample_displacement_trajectory(
         throw(ArgumentError("batch_size must be positive."))
 
     structure = _space_time_block_structure(mean, model)
-    size(root) == (length(mean), length(mean)) ||
+    size(precision_root) == (length(mean), length(mean)) ||
         throw(DimensionMismatch(
             "Precision root must match the mean.",
         ))
-    eltype(root) <: AbstractFloat ||
+    eltype(precision_root) <: AbstractFloat ||
         throw(ArgumentError(
             "Random sampling requires a primal floating-point root. " *
             "Use fixed innovations for ForwardDiff evaluations.",
         ))
 
     first_block = 1:structure.block_size
-    initial_block = sparse(root[first_block, first_block])
+    initial_block = sparse(precision_root[first_block, first_block])
     initial_factorization = lu(initial_block)
 
     transition_factorization = nothing
     coupling_block = spzeros(
-        eltype(root),
+        eltype(precision_root),
         structure.block_size,
         structure.block_size,
     )
@@ -79,13 +63,13 @@ function sample_displacement_trajectory(
         second_block =
             (structure.block_size + 1):(2 * structure.block_size)
         transition_block =
-            sparse(root[second_block, second_block])
+            sparse(precision_root[second_block, second_block])
         coupling_block =
-            sparse(-root[second_block, first_block])
+            sparse(-precision_root[second_block, first_block])
         transition_factorization = lu(transition_block)
     end
 
-    T = promote_type(eltype(mean), eltype(root))
+    T = promote_type(eltype(mean), eltype(precision_root))
     trajectories = zeros(
         T,
         structure.n_full,
@@ -149,7 +133,7 @@ deterministic and remains differentiable with ForwardDiff.
 """
 function sample_displacement_trajectory(
     mean::AbstractVector,
-    root::SparseMatrixCSC,
+    precision_root::SparseMatrixCSC,
     model::StructuralSPDEModel,
     innovations::AbstractArray{<:Real,3},
 )
@@ -170,7 +154,7 @@ function sample_displacement_trajectory(
 
     first_block = 1:structure.block_size
     initial_block =
-        sparse(root[first_block, first_block])
+        sparse(precision_root[first_block, first_block])
     initial_solver =
         build_direct_linear_solver(initial_block)
 
@@ -181,16 +165,16 @@ function sample_displacement_trajectory(
         second_block =
             (structure.block_size + 1):(2 * structure.block_size)
         transition_block =
-            sparse(root[second_block, second_block])
+            sparse(precision_root[second_block, second_block])
         transition_solver =
             build_direct_linear_solver(transition_block)
         coupling_block =
-            sparse(-root[second_block, first_block])
+            sparse(-precision_root[second_block, first_block])
     end
 
     T = promote_type(
         eltype(mean),
-        eltype(root),
+        eltype(precision_root),
         eltype(innovations),
     )
     trajectories = zeros(

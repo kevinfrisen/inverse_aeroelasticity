@@ -1,17 +1,8 @@
 using ForwardDiff
+using InverseStruct
 using LinearAlgebra
 using SparseArrays
 using Test
-
-include(
-    joinpath(
-        @__DIR__,
-        "..",
-        "src",
-        "autodiff",
-        "linear_solver.jl",
-    ),
-)
 
 @testset "SPDE type definitions parse" begin
     types_path =

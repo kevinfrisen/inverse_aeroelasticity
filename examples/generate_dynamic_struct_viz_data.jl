@@ -13,16 +13,15 @@ include(
     ),
 )
 
-# With no command-line argument, write exactly where
-# viz/dynamic_struct_viz.ipynb expects the VTU files.
+# With no command-line argument, write below the repository's ignored results
+# directory. An explicit first argument overrides the output directory.
 output_directory = if isempty(ARGS)
     normpath(
         joinpath(
             @__DIR__,
             "..",
-            "..",
-            "Masterthesis",
             "results",
+            "precision_scaling_vtk",
         ),
     )
 else
@@ -32,23 +31,21 @@ mkpath(output_directory)
 
 # Simulation configuration
 Δt = 0.01
-n_steps = 20
+n_steps = 10
+load_pressure = -1000.0
+matern_tau = 1.0e8
+parameters = (70.0e9, 0.33, 0.035, 2700.0)
 plate = PlateDiscretization(
     2.0,
     1.0;
     elements=(12,8),
 )
-material = Material(
-    70.0e9,
-    0.33,
-    0.035,
-    2700.0,
-)
+material = Material(parameters...)
 @time "Structure" structural = StructuralModel(
     plate,
     material,
     Δt;
-    load=constant_pressure(-1000.0),
+    load=constant_pressure(load_pressure),
     solver_builder=A -> build_linear_solver(
         A;
         relative_tolerance=1.0e-10,
@@ -58,7 +55,7 @@ material = Material(
 )
 @time "SPDE" spde = StructuralSPDEModel(
     structural;
-    tau=1.0e6,
+    tau=matern_tau,
     matern_range=0.4,
     smoothness=1,
 )
@@ -66,7 +63,56 @@ material = Material(
 # Compute dimensionless space-time mean and precision root separately.
 @time "Mean" mean_trajectory =
     solve_spde_mean(spde, n_steps)
-@time "Precision" precision_root = solve_spde_precision(spde, n_steps)
+fine_displacements =
+    mean_displacement_trajectory(mean_trajectory, spde)
+
+all(iseven, plate.elements) ||
+    throw(ArgumentError(
+        "Plate elements must be even for Richardson extrapolation.",
+    ))
+coarse_plate = PlateDiscretization(
+    plate.length,
+    plate.width;
+    elements=plate.elements .÷ 2,
+)
+coarse_structural = StructuralModel(
+    coarse_plate,
+    material,
+    Δt;
+    load=constant_pressure(load_pressure),
+    solver_builder=build_direct_linear_solver,
+)
+@time "Richardson trajectory" coarse_states =
+    solve_trajectory(coarse_structural, n_steps)
+coarse_displacements = hcat([
+    displacement_view(state, coarse_plate)
+    for state in coarse_states
+]...)
+richardson_estimates = map(1:n_steps) do step
+    richardson_error_estimate(
+        coarse_plate,
+        view(coarse_displacements, :, step),
+        plate,
+        view(fine_displacements, :, step),
+    )
+end
+richardson_errors =
+    richardson_error_scales(richardson_estimates)
+precision_scales = (
+    w=inv(matern_tau * richardson_errors.w_scale^2),
+    theta1=inv(
+        matern_tau * richardson_errors.theta1_scale^2,
+    ),
+    theta2=inv(
+        matern_tau * richardson_errors.theta2_scale^2,
+    ),
+)
+
+@time "Precision" precision_root = solve_spde_precision(
+    spde,
+    n_steps;
+    precision_scales=precision_scales,
+)
 block_size = spatial_state_dimension(spde)
 n_free = length(structural.free_dofs)
 n_full = spatial_dimension(structural)
@@ -77,7 +123,7 @@ n_full = spatial_dimension(structural)
     precision_root,
     block_size,
     n_steps;
-    samples=200,
+    samples=500,
     batch_size=32,
     rng=MersenneTwister(1234),
 )
@@ -124,6 +170,8 @@ end
 
 println("Wrote $(length(mean_paths)) mean and $(length(std_paths)) std files.")
 println("Output directory: ", output_directory)
+println("Maximum Richardson errors: ", richardson_errors)
+println("Fieldwise precision scales: ", precision_scales)
 println(
     "Open viz/dynamic_struct_viz.ipynb and run all cells to inspect them.",
 )

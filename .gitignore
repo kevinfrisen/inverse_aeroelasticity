@@ -44,5 +44,12 @@ __pycache__/
 # Operating system files
 .DS_Store
 Thumbs.db
-Desktop.ini/Manifest.toml
-/Project.toml
+Desktop.ini
+
+# Generated Bayesian-optimization outputs
+/bo_history_*.csv
+/examples/bo_history*.csv
+/src/case1/bo_history_*.csv
+/src/case2/bo_history_*.csv
+/src/case1/results/
+/src/case2/results/

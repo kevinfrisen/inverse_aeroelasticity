@@ -70,45 +70,6 @@ function (kernel::GradientRBFKernel)(x::AbstractVector, y::AbstractVector)
 end
 
 """
-    function_kernel_matrix(kernel, X)
-
-Build `cov(f(X), f(X))` for points stored in the columns of `X`.
-"""
-function function_kernel_matrix(
-    kernel::GradientRBFKernel,
-    X::AbstractMatrix,
-)
-    dimension, n_observations = size(X)
-    dimension == length(kernel) ||
-        throw(DimensionMismatch(
-            "X has $dimension rows; expected $(length(kernel)).",
-        ))
-    n_observations >= 1 ||
-        throw(ArgumentError("X must contain at least one observation."))
-
-    first_covariance = kernel(view(X, :, 1), view(X, :, 1))
-    covariance = Matrix{typeof(first_covariance)}(
-        undef,
-        n_observations,
-        n_observations,
-    )
-
-    for point_x in 1:n_observations
-        covariance[point_x, point_x] = kernel.signal_variance
-        for point_y in point_x+1:n_observations
-            value = kernel(
-                view(X, :, point_x),
-                view(X, :, point_y),
-            )
-            covariance[point_x, point_y] = value
-            covariance[point_y, point_x] = value
-        end
-    end
-
-    return covariance
-end
-
-"""
     gradient_rbf_blocks(kernel, x, y)
 
 Return the covariance blocks between the function value and gradient at `x`
@@ -288,6 +249,7 @@ struct GradientGP{K,M,T,F,V}
     factor::F
     alpha::V
     jitter::T
+    factor_order::Vector{Int}
 end
 
 function _gradient_noise_vector(
@@ -426,6 +388,142 @@ function build_gradient_gp(
         factor,
         alpha,
         used_jitter,
+        collect(1:length(observations)),
+    )
+end
+
+"""
+    condition_gradient_gp(
+        gp,
+        x,
+        y,
+        gradient;
+        function_noise=0,
+        gradient_noise=1e-10,
+    )
+
+Condition an existing gradient-enhanced GP on one additional function value
+and its gradient without rebuilding the covariance factorization. The kernel
+hyperparameters and prior mean remain fixed.
+"""
+function condition_gradient_gp(
+    gp::GradientGP,
+    x::AbstractVector,
+    y::Real,
+    gradient::AbstractVector;
+    function_noise::Real=0.0,
+    gradient_noise=1e-10,
+)
+    dimension, old_n = size(gp.X)
+    length(x) == dimension ||
+        throw(DimensionMismatch(
+            "x has length $(length(x)); expected $dimension.",
+        ))
+    length(gradient) == dimension ||
+        throw(DimensionMismatch(
+            "gradient has length $(length(gradient)); expected $dimension.",
+        ))
+    isfinite(y) || throw(ArgumentError("y must be finite."))
+    all(isfinite, x) ||
+        throw(ArgumentError("x must contain only finite values."))
+    all(isfinite, gradient) ||
+        throw(ArgumentError("gradient must contain only finite values."))
+    isfinite(function_noise) && function_noise >= 0 ||
+        throw(ArgumentError(
+            "function_noise must be a finite non-negative variance.",
+        ))
+
+    new_gradient_noise =
+        _gradient_noise_vector(gradient_noise, dimension, 1)
+    block_size = dimension + 1
+    canonical_cross = Matrix{Float64}(
+        undef,
+        old_n * block_size,
+        block_size,
+    )
+    for point in 1:old_n
+        blocks = gradient_rbf_blocks(
+            gp.kernel,
+            view(gp.X, :, point),
+            x,
+        )
+        canonical_cross[point, 1] = blocks.ff
+        for component in 1:dimension
+            old_gradient_index =
+                old_n + (point - 1) * dimension + component
+            canonical_cross[point, component + 1] =
+                blocks.f_grad[component]
+            canonical_cross[old_gradient_index, 1] =
+                blocks.grad_f[component]
+            for new_component in 1:dimension
+                canonical_cross[
+                    old_gradient_index,
+                    new_component + 1,
+                ] = blocks.grad_grad[component, new_component]
+            end
+        end
+    end
+    cross_covariance =
+        canonical_cross[gp.factor_order, :]
+
+    self_blocks = gradient_rbf_blocks(gp.kernel, x, x)
+    new_covariance = Matrix{Float64}(undef, block_size, block_size)
+    new_covariance[1, 1] =
+        self_blocks.ff + function_noise + gp.jitter
+    new_covariance[1, 2:end] .= self_blocks.f_grad
+    new_covariance[2:end, 1] .= self_blocks.grad_f
+    new_covariance[2:end, 2:end] .= self_blocks.grad_grad
+    for component in 1:dimension
+        new_covariance[component + 1, component + 1] +=
+            new_gradient_noise[component] + gp.jitter
+    end
+
+    old_lower = Matrix(gp.factor.L)
+    solved_cross = old_lower \ cross_covariance
+    schur_complement = Symmetric(
+        new_covariance - solved_cross' * solved_cross,
+    )
+    new_lower_factor = cholesky(schur_complement; check=true).L
+    augmented_lower = [
+        old_lower zeros(eltype(old_lower), size(old_lower, 1), block_size)
+        solved_cross' Matrix(new_lower_factor)
+    ]
+    augmented_factor = Cholesky(augmented_lower, 'L', 0)
+
+    old_centered_observations =
+        old_lower * (old_lower' * gp.alpha)
+    new_centered_observations = vcat(
+        y - gp.mean_value,
+        collect(gradient),
+    )
+    centered_observations = vcat(
+        old_centered_observations,
+        new_centered_observations,
+    )
+    alpha = augmented_factor \ centered_observations
+
+    new_n = old_n + 1
+    old_to_new_canonical = [
+        index <= old_n ? index : index + 1
+        for index in gp.factor_order
+    ]
+    new_factor_order = vcat(
+        old_to_new_canonical,
+        new_n,
+        [
+            new_n + old_n * dimension + component
+            for component in 1:dimension
+        ],
+    )
+
+    return GradientGP(
+        gp.kernel,
+        hcat(gp.X, x),
+        gp.mean_value,
+        augmented_factor,
+        alpha,
+        gp.jitter,
+        new_factor_order,
     )
 end
 
@@ -472,6 +570,82 @@ function gradient_gp_nll(
 end
 
 """
+    gradient_gp_mean_and_gradient(gp, x)
+
+Return the posterior mean and its gradient with respect to the dimensionless
+query coordinates. Unlike [`gradient_gp_mean_and_var`](@ref), this does not
+solve against the Cholesky factor and is therefore preferable for optimizing
+the posterior mean.
+"""
+function gradient_gp_mean_and_gradient(
+    gp::GradientGP,
+    x::AbstractVector,
+)
+    dimension, n_observations = size(gp.X)
+    length(x) == dimension ||
+        throw(DimensionMismatch(
+            "x has length $(length(x)); expected $dimension.",
+        ))
+
+    n_joint_observations = n_observations * (dimension + 1)
+    canonical_cross_covariance =
+        Vector{Float64}(undef, n_joint_observations)
+    canonical_cross_gradient =
+        Matrix{Float64}(undef, n_joint_observations, dimension)
+
+    for point in 1:n_observations
+        blocks = gradient_rbf_blocks(
+            gp.kernel,
+            view(gp.X, :, point),
+            x,
+        )
+        canonical_cross_covariance[point] = blocks.ff
+        canonical_cross_gradient[point, :] .= blocks.f_grad
+
+        for component in 1:dimension
+            gradient_index =
+                n_observations + (point - 1) * dimension + component
+            canonical_cross_covariance[gradient_index] =
+                blocks.grad_f[component]
+            canonical_cross_gradient[gradient_index, :] .=
+                view(blocks.grad_grad, component, :)
+        end
+    end
+
+    cross_covariance =
+        canonical_cross_covariance[gp.factor_order]
+    cross_gradient =
+        canonical_cross_gradient[gp.factor_order, :]
+    posterior_mean =
+        gp.mean_value + dot(cross_covariance, gp.alpha)
+    posterior_gradient = vec(cross_gradient' * gp.alpha)
+
+    return posterior_mean, posterior_gradient
+end
+
+"""
+    gradient_gp_mean(gp, x)
+
+Return only the posterior mean without computing the posterior variance.
+"""
+function gradient_gp_mean(gp::GradientGP, x::AbstractVector)
+    length(x) == size(gp.X, 1) ||
+        throw(DimensionMismatch(
+            "x has length $(length(x)); expected $(size(gp.X, 1)).",
+        ))
+    canonical_cross_covariance = vec(
+        gradient_function_cross_covariance(
+            gp.kernel,
+            gp.X,
+            reshape(x, :, 1),
+        ),
+    )
+    cross_covariance =
+        canonical_cross_covariance[gp.factor_order]
+    return gp.mean_value + dot(cross_covariance, gp.alpha)
+end
+
+"""
     gradient_gp_mean_and_var(gp, x)
 
 Return the posterior mean and latent-function variance at one dimensionless
@@ -487,13 +661,15 @@ function gradient_gp_mean_and_var(
         ))
 
     X_test = reshape(x, :, 1)
-    cross_covariance = vec(
+    canonical_cross_covariance = vec(
         gradient_function_cross_covariance(
             gp.kernel,
             gp.X,
             X_test,
         ),
     )
+    cross_covariance =
+        canonical_cross_covariance[gp.factor_order]
     posterior_mean = gp.mean_value + dot(cross_covariance, gp.alpha)
     solved_covariance = gp.factor \ cross_covariance
     posterior_variance = gp.kernel(x, x) -

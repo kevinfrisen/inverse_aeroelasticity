@@ -50,6 +50,60 @@ function initial_state_precision(
 end
 
 """
+    precision_scaling(
+        model;
+        w=1.0,
+        theta1=1.0,
+        theta2=1.0,
+    )
+
+Build the reduced diagonal `LinearMap` `R` for fieldwise spatial precision
+scaling. For a base spatial precision `Q`, the scaled precision is
+`R' * Q * R`. Hence a field scale `c` enters `R` as `sqrt(c)`.
+
+The map acts on the reduced spatial dofs. It does not scale the separate
+initial-state precision.
+"""
+function precision_scaling(
+    model::StructuralSPDEModel;
+    w::Real=1.0,
+    theta1::Real=1.0,
+    theta2::Real=1.0,
+)
+    scales = (w, theta1, theta2)
+    for (field, scale) in zip(
+        (:w, :theta1, :theta2),
+        scales,
+    )
+        value = primal_value(scale)
+        isfinite(value) && value > 0 ||
+            throw(ArgumentError(
+                "Precision scale for $field must be finite and positive.",
+            ))
+    end
+
+    structural = model.structural
+    plate = structural.plate
+    T = promote_type(
+        eltype(parent(model.prior.precision)),
+        map(typeof, scales)...,
+    )
+    factors = ones(T, ndofs(plate.dh))
+    field_dofs = field_dof_indices(plate.dh)
+
+    for (dofs, scale) in zip(field_dofs, scales)
+        factors[dofs] .= sqrt(convert(T, scale))
+    end
+
+    reduced_factors = factors[structural.free_dofs]
+    return LinearMap(
+        Diagonal(reduced_factors);
+        issymmetric=true,
+        isposdef=true,
+    )
+end
+
+"""
 Assemble the block-bidiagonal square root `B` of the complete dimensionless
 space-time precision without forming the normal equations `B' * B`.
 """
@@ -57,6 +111,12 @@ function joint_state_precision_sqrt(
     model::StructuralSPDEModel,
     initial_precision::AbstractMatrix,
     n_steps::Integer,
+    ;
+    precision_scales=(
+        w=1.0,
+        theta1=1.0,
+        theta2=1.0,
+    ),
 )
     n_steps >= 1 ||
         throw(ArgumentError("n_steps must be at least one."))
@@ -105,7 +165,14 @@ function joint_state_precision_sqrt(
     n_steps == 1 && return initial_root
 
     dynamic_mass = M / structural.Δt
-    spatial_root = sparse_upper_cholesky_root(Q)
+    base_spatial_root = sparse_upper_cholesky_root(Q)
+    scaling_map = precision_scaling(
+        model;
+        precision_scales...,
+    )
+    spatial_root = sparse(
+        LinearMap(base_spatial_root) * scaling_map,
+    )
     previous_displacement = sparse(
         hcat(
             displacement_scale,
