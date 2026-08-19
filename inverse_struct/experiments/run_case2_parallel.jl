@@ -18,7 +18,7 @@ const DEFAULT_STATISTICS_PATH = joinpath(
     "iteration_statistics.csv",
 )
 const DEFAULT_RUNS_DIR = joinpath(DEFAULT_RESULTS_DIR, "runs")
-const DEFAULT_N_INITIAL = 50
+const DEFAULT_N_INITIAL = 25
 const DEFAULT_N_ITER = 100
 const DEFAULT_MAXEVAL = 2_000
 const DEFAULT_HYPERPARAM_MAXEVAL = 500
@@ -38,9 +38,13 @@ function _execute_case2_run(job)
     case2 = Case2Runtime
     seed = job.seed
 
-    plate = case2.PlateDiscretization(2.0, 1.0; elements=(12, 8))
-    richardson_coarse_plate =
-        case2.coarse_plate_for_richardson(plate)
+    plate = case2.PlateDiscretization(
+        2.0, 
+        1.0; 
+        #elements=(12, 8)
+        elements=(6, 4)
+        )
+    richardson_coarse_plate = case2.coarse_plate_for_richardson(plate)
     reference_plate = case2.PlateDiscretization(
         2.0,
         1.0;

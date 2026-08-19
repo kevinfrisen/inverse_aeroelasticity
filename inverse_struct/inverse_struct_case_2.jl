@@ -113,7 +113,7 @@ function main(seed=0000)
 
     bo = run_bayesian_optimization(
         objective;
-        n_initial=50,
+        n_initial=25,
         n_iter=100,
         exploration_weight=0.0,
         maxeval=1_000,
