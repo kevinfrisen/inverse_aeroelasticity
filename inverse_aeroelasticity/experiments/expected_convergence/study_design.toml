@@ -1,0 +1,56 @@
+study = "gp_bobyqa_sobol_keep_50"
+random_search_study = "random_search_125"
+methods = ["case1", "case2", "random_search"]
+meshes = ["very_low", "low", "low_mid", "medium"]
+master_seed = 2026
+runs_per_case_and_mesh = 50
+n_initial = 25
+n_iterations = 100
+fresh_candidate_observations = true
+imported_gp_states = false
+save_gp = true
+final_gp_observations = 125
+final_hyperparameter_fit_observations = 115
+reference_sha256 = "722b7f304a4266a3a36497d658aed0047b2084c1d450c7f3173a3160ef6a4580"
+
+[hyperparameters]
+optimizer = "LN_BOBYQA"
+starts = 25
+maxeval_per_start = 5000
+refit_interval = 10
+bounds = [1e-12, 1e5]
+initial_step = 0.5
+xtol_rel = 1e-8
+ftol_rel = 1e-9
+
+[acquisition]
+sobol_points = 10000
+starts = 20
+local_iterations = 50
+keep_best_unmodified_sobol = true
+
+[solver]
+time_steps = 10
+time_step_size = 0.01
+causal_iterations = 30
+joint_iterations = 15
+reference_joint_iterations = 50
+newton_decrement_tolerance = 1e-5
+mean_change_tolerance = 1e-4
+kutta = 100.0
+regularization = 1e-10
+case2_distance_samples = 10
+candidate_structure_elements = [4, 8]
+reference_structure_elements = [20, 40]
+observation_elements = [10, 20]
+candidate_residual_sigmas = [0.3, 1.0, 1.0]
+initial_material_parameters = [1e11, 0.30, 0.035, 2750.0]
+attack_deg = 10.0
+mach_inf = 0.3
+a_inf = 340.29
+rho_inf = 1.225
+gamma = 1.4
+candidate_matern_tau = [1e-5, 1e-2, 1e-2]
+candidate_matern_range = [0.5, 0.5, 0.5]
+candidate_matern_smoothness = [0, 1, 1]
+reference_matern_smoothness = [1, 1, 1]

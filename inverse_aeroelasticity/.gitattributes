@@ -1,0 +1,6 @@
+# Source and configuration checksums must match on Windows and Linux.
+* text=auto eol=lf
+
+# Reference validation uses the original bytes of the Gmsh files.
+*.msh binary
+*.bin binary

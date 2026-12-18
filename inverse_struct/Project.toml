@@ -1,6 +1,5 @@
 name = "InverseStruct"
 uuid = "d979377f-2651-4333-8334-01ad3983b5a7"
-authors = ["Kevin"]
 version = "0.1.0"
 
 [deps]
