@@ -1,6 +1,35 @@
 import GaussianMarkovRandomFields as GMRF
 using SparseArrays
 
+@testset "Gauss-Newton step acceptance" begin
+    # The first full step is -0.5 for every curvature. Only the merit of
+    # the proposed state tells us whether that step can be accepted.
+    function solve_scalar(curvature, report; max_iter = 10)
+        residual(x) = [1 + x[1] + curvature * x[1]^2]
+        prior = GMRF.WorkspaceGMRF(zeros(1), spdiagm(ones(1)))
+        model = GMRF.NonlinearLeastSquaresModel(residual, 1)
+        pattern = spdiagm([true])
+        IA.set_sparsity_pattern!(model, pattern, pattern)
+        likelihood = IA.CachedNonlinearLeastSquaresLikelihood(
+            model(zeros(1); σ = 1.0), zeros(1), pattern, pattern,
+        )
+        return only(IA._equilibrated_gaussian_approximation(
+            prior, likelihood; max_iter, convergence_report = report, mean_only = true,
+        ))
+    end
+
+    report = Ref{Any}(nothing)
+    @test solve_scalar(1e10, report) == 0.0
+    @test !report[].converged && report[].reason == :line_search_failed
+    @test_throws ErrorException solve_scalar(1e10, nothing)
+
+    # A heavily damped step decreases the objective but is still far from stationary.
+    @test solve_scalar(1.5e4, report; max_iter = 1) ≈ -5e-5
+    @test !report[].converged && report[].reason == :maximum_iterations
+    @test solve_scalar(0.0, report) ≈ -0.5
+    @test report[].converged
+end
+
 @testset "Structural posterior marginals" begin
     solver = (
         structural_observation = (H_w = spdiagm(ones(2)), w_reference = [0.1, 0.3]),

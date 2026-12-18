@@ -1,3 +1,5 @@
+import Ferrite
+
 @testset "Freestream and unsteady pressure" begin
     flow = FullPotentialParameters(10.0, 0.3, 340.29, 1.225, 1.4)
     rho = density(flow.v_inf, 0.0, flow)
@@ -27,6 +29,19 @@ end
         n_time_steps = 1, time_step_size = 0.01, joint_ordering_cache_directory = nothing,
     )
     try
+        # Reconstruct the physical points independently from the stored P1 shapes.
+        aero = solver.discretization.aerodynamic
+        geometry = solver.operator.interface_geometry
+        xyz = zeros(3, Ferrite.ndofs(aero.dh))
+        for (node, dof) in enumerate(IA.node_to_dof(aero.dh))
+            xyz[:, dof] .= Ferrite.get_node_coordinate(aero.grid, node)
+        end
+        @test all(eachindex(geometry.pair_ids)) do i
+            plus = xyz[:, geometry.plus_dofs[:, i]] * geometry.plus_shapes[:, i]
+            minus = xyz[:, geometry.minus_dofs[:, i]] * geometry.minus_shapes[:, i]
+            norm(plus - minus) <= 1.0e-10
+        end
+
         material = (E = 70e9, nu = 0.33, h = 0.035, rho = 2700.0)
         result = solve_aeroelasticity!(solver, material; joint_max_iterations = 15)
         @test result.finite && result.joint_mean_converged

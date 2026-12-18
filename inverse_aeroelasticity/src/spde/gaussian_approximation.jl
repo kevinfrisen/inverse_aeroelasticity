@@ -13,7 +13,7 @@ end
 
 function _domain_safe_ga_line_search(
     prior, Q_p, h, energy_k, likelihood, x_k, step, alpha;
-    max_linesearch_iter::Int, newton_dec_tol::Real, verbose::Bool, retry_full::Bool,
+    max_linesearch_iter::Int, verbose::Bool,
 )
     loglik_k = GaussianMarkovRandomFields.loglik(x_k, likelihood)
     obj_current = energy_k - loglik_k
@@ -21,41 +21,23 @@ function _domain_safe_ga_line_search(
     obj_accept = obj_current + GaussianMarkovRandomFields._merit_atol(
         abs(energy_k) + abs(loglik_k),
     )
-    if retry_full && alpha < one(alpha)
-        x_full = x_k - step
-        merit_full = _domain_safe_trial_merit(prior, Q_p, h, likelihood, x_full)
-        if isfinite(merit_full) && merit_full <= obj_accept
-            verbose && println("    Accepted full step (alpha=1)")
-            return x_full, one(alpha)
-        end
-        verbose && println("    Full step rejected, resuming at alpha=", round(alpha; digits=4))
-    end
+    # Retry a full step first. After a damped step, resume backtracking
+    # from the square root of the previously accepted scale.
+    retry_scale = alpha < 1 ? sqrt(alpha) : 0.1
+    trial_scale = 1.0
     for ls_iter in 1:max_linesearch_iter
-        candidate_scale = alpha
-        candidate = x_k - candidate_scale * step
+        candidate = x_k - trial_scale * step
         merit = _domain_safe_trial_merit(prior, Q_p, h, likelihood, candidate)
         if isfinite(merit) && merit <= obj_accept
-            alpha = sqrt(alpha)
             verbose && ls_iter > 1 && println(
-                "    Accepted at alpha=", round(candidate_scale; digits=3),
-                " after ", ls_iter, " backtracks",
+                "    Accepted at alpha=", trial_scale,
+                " after ", ls_iter - 1, " backtracks",
             )
-            return candidate, alpha
+            return (state = candidate, alpha = trial_scale, merit = merit)
         end
-        alpha *= 0.1
-        verbose && println("    Backtrack: alpha=", round(alpha; digits=4))
-        if alpha * norm(step, Inf) < newton_dec_tol / 1000 && isfinite(merit)
-            # Keep GMRF 0.14's small-step behavior for valid states. Its
-            # previous candidate must never be accepted if outside the domain.
-            return candidate, alpha
-        end
+        trial_scale = ls_iter == 1 ? retry_scale : trial_scale * 0.1
     end
-    # GMRF takes one final, smaller step after exhausting the backtrack budget.
-    # Check it explicitly so invalid trials cannot escape via this fallback.
-    candidate = x_k - alpha * step
-    isfinite(_domain_safe_trial_merit(prior, Q_p, h, likelihood, candidate)) ||
-        error("Line search exhausted without a finite admissible trial state.")
-    return candidate, alpha
+    return nothing
 end
 
 function _precision_diagonal_scale(precision)
@@ -342,8 +324,10 @@ function _equilibrated_gaussian_approximation(
             negative_score,
             scale,
         )
-        alpha_previous = alpha
-        x_new, alpha = _domain_safe_ga_line_search(
+        decrement = dot(negative_score, step)
+        isfinite(decrement) && decrement >= 0 ||
+            error("Invalid squared Newton decrement: $decrement")
+        trial = _domain_safe_ga_line_search(
             prior,
             Q_prior,
             information,
@@ -353,26 +337,29 @@ function _equilibrated_gaussian_approximation(
             step,
             alpha;
             max_linesearch_iter = max_linesearch_iter,
-            newton_dec_tol = newton_dec_tol,
             verbose = verbose,
-            retry_full = true,
         )
+        if trial === nothing
+            termination = :line_search_failed
+            mean_change = relative_mean_change = NaN
+            break
+        end
+        alpha_previous = alpha
+        alpha = trial.alpha
+        x_new = trial.state
 
-        # Match GMRF 0.14's workspace loop: squared, undamped Newton
-        # decrement and ordinary Euclidean changes in the accepted state.
-        decrement = dot(negative_score, step)
         mean_change = norm(x_new - x_k)
         relative_mean_change = mean_change / max(norm(x_k), 1.0e-10)
         reason = _ga_convergence_reason(
             decrement, mean_change, relative_mean_change,
-            newton_dec_tol, mean_change_tol,
+            newton_dec_tol, mean_change_tol, alpha,
         )
         if verbose
             println(
                 "  Iter $iteration/$max_iter: Newton dec = ",
                 round(decrement; sigdigits = 3),
                 ", alpha = ",
-                round(alpha; digits = 3),
+                round(alpha; sigdigits = 3),
             )
             flush(stdout)
         end
@@ -392,31 +379,14 @@ function _equilibrated_gaussian_approximation(
                     newton_dec_tol,
                     iteration,
                 )
-            # Record the first polishing decrement: this is the framework's
-            # actual convergence check, not the predictor's extrapolation.
-            first_decrement = Ref{Union{Nothing,Float64}}(nothing)
-            solve_with_current_factor = function (gradient)
-                correction = _equilibrated_workspace_solve(
-                    workspace, gradient, scale,
-                )
-                if first_decrement[] === nothing
-                    first_decrement[] = dot(gradient, correction)
-                end
-                return correction
-            end
-            x_final = GaussianMarkovRandomFields._frozen_finish(
-                prior,
-                observation_likelihood,
-                solve_with_current_factor,
-                x_new,
-                newton_dec_tol,
-                verbose,
-                iteration,
+            finish = _guarded_frozen_finish(
+                prior, Q_prior, information, observation_likelihood,
+                workspace, scale, trial, newton_dec_tol,
             )
-            if x_final !== nothing
+            if finish !== nothing
                 termination = :predictive_newton_decrement
-                frozen_decrement = first_decrement[]
-                x_k = x_final
+                frozen_decrement = finish.first_decrement
+                x_k = finish.state
                 verbose && println("  Converged with frozen-factorization finish")
                 break
             end
@@ -430,6 +400,11 @@ function _equilibrated_gaussian_approximation(
         convergence_report, termination, iterations_executed,
         decrement, mean_change, relative_mean_change, frozen_decrement,
     )
+    if termination === :line_search_failed
+        message = "Line search failed at iteration $iterations_executed. No acceptable step found."
+        convergence_report === nothing && error(message)
+        verbose && println("  ", message)
+    end
     termination === :maximum_iterations && verbose &&
         println("  Reached max_iter without convergence")
     return mean_only ? copy(x_k) :
@@ -442,4 +417,28 @@ function _equilibrated_gaussian_approximation(
             diagonal_indices,
             sparse_hessian_map,
         )
+end
+
+# The frozen factorization can be inaccurate away from the mode. Accept the
+# optional corrections only if every one passes the merit and decrement checks.
+# Otherwise the caller continues from the last accepted ordinary step.
+function _guarded_frozen_finish(
+    prior, Q_prior, information, likelihood, workspace, scale, trial, newton_dec_tol,
+)
+    x, merit = trial.state, trial.merit
+    first_decrement = nothing
+    for j in 1:GaussianMarkovRandomFields._FROZEN_FINISH_STEPS
+        gradient = (Q_prior * x - information) .- GaussianMarkovRandomFields.loggrad(x, likelihood)
+        step = _equilibrated_workspace_solve(workspace, gradient, scale)
+        decrement = dot(gradient, step)
+        0 <= decrement < newton_dec_tol || return nothing
+        j == 1 && (first_decrement = decrement)
+        candidate = x - step
+        candidate_merit = _domain_safe_trial_merit(prior, Q_prior, information, likelihood, candidate)
+        isfinite(candidate_merit) &&
+            candidate_merit <= merit + GaussianMarkovRandomFields._merit_atol(abs(merit)) ||
+            return nothing
+        x, merit = candidate, candidate_merit
+    end
+    return (; state = x, first_decrement)
 end

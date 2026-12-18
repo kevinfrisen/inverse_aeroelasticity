@@ -103,6 +103,29 @@ function precompute_kutta_geometry(disc::Aeroelasticity)
     )
 end
 
+# Opposite facets can number their vertices differently. Structural values
+# follow the plus side, so match the minus rule in physical coordinates.
+function _plate_minus_permutation(
+    plus_values, minus_values, plus_coords, minus_coords, pair_id,
+)
+    n = getnquadpoints(plus_values)
+    getnquadpoints(minus_values) == n ||
+        error("Quadrature counts differ on plate facet pair $pair_id.")
+    minus_points = [spatial_coordinate(minus_values, q, minus_coords) for q in 1:n]
+    permutation = Vector{Int}(undef, n)
+    for q in 1:n
+        x = spatial_coordinate(plus_values, q, plus_coords)
+        matches = findall(y -> norm(x - y) <= 1.0e-9, minus_points)
+        length(matches) == 1 || error(
+            "Expected one minus point for quadrature point $q on plate facet pair $pair_id.",
+        )
+        permutation[q] = only(matches)
+    end
+    isperm(permutation) ||
+        error("Plate facet pair $pair_id has a repeated minus quadrature point.")
+    return permutation
+end
+
 function precompute_interface_geometry(disc::Aeroelasticity)
     aerodynamic = disc.aerodynamic
     structure = disc.structure
@@ -141,6 +164,7 @@ function precompute_interface_geometry(disc::Aeroelasticity)
     last_pair_id = 0
     current_plus_dofs = Int[]
     current_minus_dofs = Int[]
+    minus_permutation = Int[]
     point_count = 0
 
     for (point_id, structure_point) in enumerate(
@@ -176,15 +200,20 @@ function precompute_interface_geometry(disc::Aeroelasticity)
             Ferrite.reinit!(minus_cache, pair.minus)
             Ferrite.reinit!(plus_values, plus_cache)
             Ferrite.reinit!(minus_values, minus_cache)
+            minus_permutation = _plate_minus_permutation(
+                plus_values, minus_values,
+                getcoordinates(plus_cache), getcoordinates(minus_cache), pair_id,
+            )
             current_plus_dofs = celldofs(plus_cache)
             current_minus_dofs = celldofs(minus_cache)
             last_pair_id = pair_id
         end
 
+        minus_q = minus_permutation[q_point]
         plus_cell_ids[point_id] = pair.plus[1]
         minus_cell_ids[point_id] = pair.minus[1]
         plus_weights[point_id] = getdetJdV(plus_values, q_point)
-        minus_weights[point_id] = getdetJdV(minus_values, q_point)
+        minus_weights[point_id] = getdetJdV(minus_values, minus_q)
 
         for (basis_index, local_dof) in pairs(potential_range)
             plus_dofs[basis_index, point_id] =
@@ -194,7 +223,7 @@ function precompute_interface_geometry(disc::Aeroelasticity)
             plus_shapes[basis_index, point_id] =
                 shape_value(plus_values, q_point, basis_index)
             minus_shapes[basis_index, point_id] =
-                shape_value(minus_values, q_point, basis_index)
+                shape_value(minus_values, minus_q, basis_index)
         end
     end
 

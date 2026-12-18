@@ -96,10 +96,11 @@ function _resolve_convergence_scales(parameters, supplied)
     )
 end
 
-# Stopping policy of GaussianMarkovRandomFields 0.14.0. The physical diagnostic
-# scales above are deliberately not used in these Euclidean state norms.
-function _ga_convergence_reason(decrement, change, relative_change, dec_tol, change_tol)
+# Damping can make a large Newton correction look arbitrarily small. Only use
+# the change criteria for full steps. The decrement uses the undamped step.
+function _ga_convergence_reason(decrement, change, relative_change, dec_tol, change_tol, alpha)
     decrement < dec_tol && return :newton_decrement
+    alpha == 1 || return nothing
     change < change_tol && return :absolute_mean_change
     relative_change < change_tol && return :relative_mean_change
     return nothing
@@ -110,7 +111,10 @@ function _record_ga_convergence!(
 )
     report === nothing && return nothing
     report[] = (
-        converged = reason !== :maximum_iterations,
+        converged = reason in (
+            :newton_decrement, :absolute_mean_change, :relative_mean_change,
+            :predictive_newton_decrement,
+        ),
         reason = reason,
         iterations = iterations,
         # These three metrics belong to the last ordinary iteration.

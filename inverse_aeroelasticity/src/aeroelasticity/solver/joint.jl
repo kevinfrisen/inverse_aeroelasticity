@@ -6,12 +6,13 @@ Solve one material parameter set without rebuilding any fixed model data.
 computes an adaptively predicted causal trajectory and then the joint MAP mean.
 It never writes VTU files.
 
-Both causal and joint iterations use the GaussianMarkovRandomFields 0.14
-stopping rule: squared Newton decrement < `newton_dec_tol=1e-5`, OR absolute
-or relative Euclidean mean change < `mean_change_tol=1e-4`. Predictive
-convergence includes the framework's three frozen-factorization corrections.
-With diagnostics enabled, `convergence` reports the actual joint termination;
-`joint_mean_converged` is false when only the iteration limit was reached.
+Both causal and joint iterations check the squared Newton decrement against
+`newton_dec_tol=1e-5`. Only full steps can also stop on an absolute or relative
+Euclidean mean change below `mean_change_tol=1e-4`. Predictive convergence
+requires three successful corrections with the existing factorization.
+With diagnostics enabled, a failed joint line search returns the last accepted
+state with `joint_mean_converged=false` and reason `:line_search_failed`.
+A line search failure without a diagnostic report raises an error.
 
 The returned state array is a copy and therefore remains valid after the next
 solve. Set `return_joint_posterior=true` only for immediate posterior
